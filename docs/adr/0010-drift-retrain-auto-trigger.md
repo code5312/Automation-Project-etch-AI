@@ -98,18 +98,23 @@ champion 동적 조회(결정 1) 코드에 도달하기도 전에 실패. 보완
   — `triggered`일 때만 돌게 조건을 걸어 평소엔 불필요한 재시뮬레이션을 피함).
 - `data/raw`+`data/processed`+`data/splits.json`: **2026-11-25 2차 보완(사용자
   지시, 방법 1 채택)** — 캐시 미스 시 ViennaPS 재시뮬레이션(400개, 불가능) 대신
-  이미 공개된 GitHub Release(`data-v1-n400` 태그, `etch-raw-n400.zip`, 42MB)를
-  `gh release download`로 받아 자동 복구한다[확인, 2026-11-25 — 자산을 실제로
-  받아 구조 확인: `<run_id>/meta.json` 400개(ood0000~19, 나머지 r####) +
-  `recipes.json`]. 받은 뒤 `scripts/gen_splits.py`(raw 불필요, 고정 seed 순수
-  계산 — [확인, 코드 직접 읽음])로 `data/splits.json` 생성, W3-04 당시와 동일한
-  명령(`process_dataset(..., max_workers=4)`)으로 ETL. 결과 `dataset_hash`가
-  `execute.py::VAL40_GRAPHS_ROOT`가 하드코딩한 `4b8c0ce1bc98`와 다르면
-  (`data/processed/4b8c0ce1bc98` 디렉터리 부재) 워크플로우가 `::error::`로 명시적
-  실패 — 조용히 틀린 채 넘어가지 않게.
-  이 자산은 W3-12 버그 수정 전 버전(ADR-0007)이지만, 그 버그는 OOD 레시피만
-  건드렸고 게이트 C는 `val` 분할만 쓴다(`_val40_run_ids`, OOD 전혀 안 씀) — 이
-  용도엔 무관[확인, W3-12 범위 재확인].
+  이미 공개된 GitHub Release를 `gh release download`로 받아 자동 복구한다[확인,
+  2026-11-25 — 자산을 실제로 받아 구조 확인: `<run_id>/meta.json` 400개
+  (ood0000~19, 나머지 r####) + `recipes.json`]. 받은 뒤 `scripts/gen_splits.py`
+  (raw 불필요, 고정 seed 순수 계산 — [확인, 코드 직접 읽음])로 `data/splits.json`
+  생성, W3-04 당시와 동일한 명령(`process_dataset(..., max_workers=4)`)으로
+  ETL. 결과 `dataset_hash`가 `execute.py::VAL40_GRAPHS_ROOT`가 하드코딩한
+  `4b8c0ce1bc98`와 다르면(`data/processed/4b8c0ce1bc98` 디렉터리 부재)
+  워크플로우가 `::error::`로 명시적 실패 — 조용히 틀린 채 넘어가지 않게.
+
+  최초(2026-11-25) 사용한 자산은 `data-v1-n400` 태그/`etch-raw-n400.zip`였고,
+  "W3-12 버그 수정 전 버전이지만 OOD 레시피만 건드렸고 게이트 C는 val 분할만
+  써서(`_val40_run_ids`) 무관하다"고 판단했다. 이 판단은 **평가 결과 정합성**
+  관점에선 맞지만 **해시 재현** 관점에선 틀렸음이 2026-12-10 실제 실행으로
+  드러났다(`compute_dataset_hash`가 분할 구분 없이 400개 전부를 해시) — 상세
+  경위와 해결(2026-12-11, `data-v1.1-n400` 태그로 재업로드)은 아래 "명시적으로
+  인정하는 한계" 4번 참고. 현재 워크플로우는 `data-v1.1-n400` 태그/
+  `etch-raw-n400-v1.1.zip` 자산을 사용한다.
 
 **명시적으로 인정하는 한계**[제안, 전부 실제 스케줄 실행으로 재확인 전]:
 
@@ -128,15 +133,93 @@ champion 동적 조회(결정 1) 코드에 도달하기도 전에 실패. 보완
    남을 수 있다 — 재시도(다음 스케줄 또는 수동 `workflow_dispatch`)가 필요하다.
    이번 ADR에서 해결하지 않음(시간 상자를 쪼개 여러 실행에 나누는 설계는 범위 밖,
    필요해지면 별도 ADR).
-4. **`data/raw`(원본 400개)는 2026-11-25 2차 보완으로 GitHub Release 다운로드
-   경로가 생겼지만, 그 경로 자체에도 한계가 있다**[제안, 실제 CI 실행으로 재확인
-   전]: (a) Release 자산이 삭제·태그 변경되면 다운로드가 실패한다(현재는 사용자
-   팀 소유 공개 Release라 통제 가능하지만 외부 요인). (b) ETL 재현이 정확히
-   `4b8c0ce1bc98`를 만든다는 보장은 "같은 입력(raw+splits)이면 같은 해시"라는
-   `process_dataset`의 결정론 가정에 의존한다 — `THETA_KEYS`나 ETL 로직이 그동안
-   바뀌었으면(이력상 바뀐 적 없음, 2026-11-25 기준) 다른 해시가 나오고, 이 경우
-   워크플로우가 `::error::`로 명시적으로 실패한다(조용히 틀리지 않음, 위 결정 2
-   참고) — 그 실패를 해결하려면 `VAL40_GRAPHS_ROOT` 쪽을 사람이 다시 봐야 한다.
+4. ~~**`data/raw`(원본 400개) GitHub Release 다운로드 경로는 현재 상태로는 항상
+   실패한다**~~ → **2026-12-11 해결됨**[확인]. 발견 당시(2026-12-10) 경위:
+   당초(2026-11-25) 예상했던 한계는 (a) Release 자산 삭제·태그 변경 시 다운로드
+   실패, (b) ETL 비결정론 — 였는데, 실제로 실행해보니 (b)가 아니라 **W3-12
+   범위 판단 자체의 공백**이 원인이었다: `etl.py::compute_dataset_hash`는 OOD를
+   포함한 400개 run_id 전체의 `params_hash`로 해시를 낸다(분할별로 구분하지
+   않음) — 당시 Release 자산(`data-v1-n400`/`etch-raw-n400.zip`)의 OOD 12개
+   (`ood0004,07,08,09,10,12,13,14,15,17,18,19`)는 W3-12 수정 전 값이라, 로컬
+   raw(수정 후)와 다른 `dataset_hash`가 나왔다(실측: 구 Release로는
+   `d36013b016bd`, 로컬 raw로는 기대대로 `4b8c0ce1bc98` — 같은 ETL 코드·같은
+   splits.json으로 직접 재현해 교차검증함). "게이트 C는 val 분할만 써서 OOD는
+   무관하다"는 **평가 결과 정합성** 관점에선 맞지만(두 raw 어느 쪽으로 ETL해도
+   val 그래프 자체는 동일), **해시 재현** 관점에선 틀렸음이 드러났다 — 이 때문에
+   당시 다운로드 경로는 매번 `::error::` 가드에 걸려 Gate C를 한 번도 통과시키지
+   못했다(조용히 틀리진 않지만, 자동화 자체가 기능하지 않는 상태).
+
+   **해결**: 사용자가 네 가지 대안(Release 재업로드/해시 규칙에서 OOD 제외/동적
+   해시/현 상태 유지) 중 **Release 자산 재업로드**를 선택(ADR-0007 "실행 주체"
+   원칙에 따라 실제 업로드는 사용자가 직접 수행, Claude는 자산 준비·검증만).
+   로컬 `data/raw`(W3-12 수정 후, 400개 전부)를 그대로 패키징해 새 불변 태그
+   `data-v1.1-n400`(자산 `etch-raw-n400-v1.1.zip`, 기존 `data-v1-n400`은
+   ADR-0007 결정 2에 따라 보존·미변경)으로 업로드[확인, 2026-12-11 — 격리된
+   디렉터리에서 다운로드→`gen_splits.py`→`process_dataset` 재실행해
+   `dataset_hash=4b8c0ce1bc98` 정확히 재현 검증 완료, ETL 582.3초]. 워크플로우의
+   `gh release download` 대상을 `data-v1.1-n400`/`etch-raw-n400-v1.1.zip`으로
+   갱신. 상세 근거: `reports/evidence/W9-06_drift_retrain_auto_trigger.md` §7.
+5. **동시 실행 시 레지스트리 캐시 경합**[제안, 2026-12-10 코드 리뷰 지적, 미해결]:
+   `concurrency:` 그룹을 안 걸어서, 스케줄과 수동 `workflow_dispatch`가 겹치면
+   각자 자기 `run_id` 키로 따로 저장하고 다음 실행은 그중 "가장 최근 것" 하나만
+   복원한다 — 둘 중 하나의 champion 승격이 조용히 무시될 수 있다. 고치려면
+   `concurrency:` 그룹으로 동시 실행 자체를 막아야 하는데, 그러면 "콜드런이
+   길면 다음 스케줄이 건너뛰어진다"는 새 트레이드오프가 생겨 별도 사용자 결정이
+   필요 — 이번 보완에서는 미해결로 남김.
+
+**2026-12-10 코드 리뷰 보완(`/code-review high`, 사용자 요청 — 푸시 전, 수동
+`workflow_dispatch` 테스트 전에 먼저 정적 리뷰)**: 8건 발견, 실제 수정한 것:
+
+1. **캐시 불변 키 + "부분 실패"를 "완료"로 영구 저장**[확인, 코드 리뷰]: `data/raw`
+   캐시 저장이 `if: always()`인데 적중 판정은 `data/raw`가 비어있지 않음만 봤다 —
+   ETL이 중간에 실패해도 `data/raw`만 저장되면, 캐시 키(`original-dataset-v1`)가
+   불변이라 다음 실행부터 영원히 `data/processed`/`splits.json` 없는 상태로
+   고착된다. 같은 문제가 `data/drift_monitor`·`data/drift`(모니터링/재학습용
+   drift raw)에도 있었다 — 둘 다 `actions/cache@v4`(복원+자동저장 결합형)를 써서,
+   시뮬레이션이 중간에 죽어도(잡 타임아웃 등) GitHub가 그 부분 상태를 그대로
+   저장해버리는 구조였다. **수정**: 세 캐시 전부 restore/save로 분리하고, 적중
+   판정을 "완료 조건"(data/raw: processed+splits+raw 셋 다 존재, drift_monitor/
+   drift: `find ... -name meta.json | wc -l`로 완료 레시피 수를 직접 세어 10개/
+   60개와 비교)으로 강화, 저장도 해당 생성 스텝이 실제로 `success`했을 때만 하도록
+   조건을 걸었다.
+2. **레지스트리 캐시 부분 손실 시 무한 크래시 루프 위험**[제안, 정확한 발생 경로는
+   코드 리뷰 지적, 실제 재현은 못함]: `restore-keys` 접두사 복원이 `registry/
+   current`는 가리키는데 대응하는 `runs/retrain/<ts>/model.pt`가 없는 손상 상태를
+   들고 오면 `current_champion_ckpt()`가 `RuntimeError`로 죽고, 그 죽은 상태가
+   다음 `if: always()` 저장에 그대로 다시 저장돼 "baseline으로 우아하게
+   재부트스트랩"이라던 원래 주장과 달리 복구가 안 될 수 있었다. **수정**: 레지스트리
+   복원 직후 `current_champion_ckpt()`를 미리 호출해 검증하는 스텝을 추가 —
+   실패하면 손상으로 간주해 `registry/current`를 지우고 다음 스텝부터 baseline
+   경로로 흐르게 한다.
+3. **레거시 champion 경로 매핑이 `execute.py`에 또 하드코딩돼 있었다**[확인, 코드
+   리뷰 — `inference.py`의 `_ARTIFACT_PATHS`와 별개로 `{"mgn_tuned_ep2":
+   CHAMPION_CKPT}`를 인라인으로 썼다, W7-01이 고치려던 바로 그 "경로가 두 곳에
+   따로 있다가 벌어지는 불일치" 패턴 재발 위험]. **수정**: `execute.py`가
+   `inference.py`의 `_ARTIFACT_PATHS`를 그대로 import해서 쓰도록 교체(단일 소스).
+4. **champion 무결성 검증 누락**[확인, 코드 리뷰]: `serve/inference.py::
+   load_champion`은 SHA-256 무결성 검증(`reg.verify_artifact`)을 하는데
+   `current_champion_ckpt()`는 안 했다 — 서빙과 재학습이 같은 champion에 다른
+   신뢰 기준을 적용하는 셈이었다. **수정**: 같은 검증을 추가.
+5. **`model_id`가 빈 문자열인 엣지케이스**[확인, 코드 리뷰]: `if model_id is None`
+   만 체크해 포인터 파일이 존재하지만 내용이 빈 문자열인 경우(강제 종료로 끊긴
+   쓰기 등)를 못 잡았다 — `pathlib`이 빈 문자열 세그먼트를 접어버려 의도치 않은
+   경로를 보게 될 수 있었다. **수정**: `if not model_id`로 교체(`inference.py`와
+   동일 패턴).
+6. **`make_gate_fn`의 기본 파라미터가 옛 baseline으로 고정**[확인, 코드 리뷰 —
+   지금은 `run()`이 항상 명시적으로 넘겨서 실제 버그는 아니었지만, 이 ADR 전체의
+   요점(champion은 더 이상 보통 baseline이 아님)과 모순되는 함정이었다]. **수정**:
+   기본값 제거, 필수 인자로 변경 — 유일한 다른 호출부(`run_retrain_demo.py`, 의도
+   적으로 baseline 고정을 씀)는 그 값을 명시적으로 넘기도록 수정.
+7. 동시 실행(스케줄+수동) 시 레지스트리 캐시 키 충돌로 한쪽의 champion 승격이
+   조용히 사라질 수 있다는 지적[제안, 코드 리뷰 — 실제 동시 실행 설정(동시성 제한
+   없음)에서는 발생 가능하나, 실제로 두 실행이 겹친 사례는 없어 재현 못함]은 이번에
+   고치지 않았다 — 해결하려면 `concurrency:` 그룹으로 동시 실행 자체를 막아야
+   하는데, 그러면 "콜드런이 길어지면 다음 스케줄이 건너뛰어진다"는 새 트레이드오프가
+   생겨 사용자 판단이 필요하다. 아래 "명시적으로 인정하는 한계"에 추가.
+8. 단위테스트(`tests/unit/test_execute_champion_resolution.py`): 기존 4건을
+   `reg.register()`(카드까지 생성, 실제 운영 경로와 동일) 기반으로 재작성 + 신규
+   2건(빈 문자열 포인터 후퇴, 무결성 불일치 시 RuntimeError) 추가 — 총 6건, 전부
+   PASS[확인].
 
 ## 비용·트레이드오프
 

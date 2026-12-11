@@ -7,6 +7,12 @@ name: drift-retrain-schedule
 # LRU)에 종속된 최선 노력 수준이다[제안]. 이 워크플로우의 registry/ 상태는 사용자 로컬
 # PC의 registry/와 서로 다른, 별도로 갈라진 레지스트리일 수 있다 — 통합은 범위 밖
 # (ADR-0010 "알려진 한계" 참고).
+#
+# 2026-12-10 코드 리뷰 보완: 캐시 키가 전부 불변(immutable)이라, "부분 실패"를
+# "완료"로 저장해버리면 다음 실행부터 영구적으로 불완전한 상태를 "캐시 적중"으로
+# 오판한다 — 아래 각 캐시의 적중 판정을 "디렉터리가 비어있지 않음"이 아니라 "완료
+# 조건"으로 강화하고, 저장(`actions/cache/save`)도 해당 생성 스텝이 실제로 성공했을
+# 때만 하도록 바꿨다. 자세한 내용은 ADR-0010 "2026-12-10 코드 리뷰 보완" 참고.
 
 on:
   schedule:
@@ -38,8 +44,10 @@ jobs:
       # 모니터링 레시피 raw 시뮬레이션(ViennaPS, 레시피당 8~47분 — 10개면 수시간
       # [확인, run_drift_sim.py 모듈 독스트링])은 configs/sim/live.yaml이 안 바뀌면
       # 다시 돌릴 필요 없다 — 해당 파일 해시로 캐시(바뀌면 키가 달라져 자동 재생성).
+      # 2026-12-10 보완: 저장을 "완료 시에만"으로 바꾸려면 restore/save를 분리해야
+      # 해서 (이전엔 restore+자동저장이 한 번에 묶인 actions/cache@v4였다) 쪼갰다.
       - name: Restore drift-monitor raw cache
-        uses: actions/cache@v4
+        uses: actions/cache/restore@v4
         with:
           path: data/drift_monitor
           key: drift-monitor-raw-${{ hashFiles('configs/sim/live.yaml') }}
@@ -57,12 +65,39 @@ jobs:
           restore-keys: |
             registry-state-
 
-      - name: Run drift sim if monitor raw cache missed
+      # 2026-12-10 코드 리뷰 보완: restore-keys 접두사 복원이 (어떤 경로로든) current
+      # 포인터는 가리키는데 그 아티팩트 파일은 없는 손상 상태를 들고 오면,
+      # current_champion_ckpt()가 RuntimeError로 죽고 — 그 죽은 상태가 다음 always()
+      # 저장에 그대로 다시 저장돼 영원히 복구 안 되는 크래시 루프가 될 수 있다
+      # [제안, 정확한 발생 경로는 코드 리뷰로 지적됐을 뿐 실제 재현은 못함]. ADR-0010이
+      # 원래 주장한 "손상 시 baseline으로 우아하게 재부트스트랩"을 실제로 보장하도록,
+      # 여기서 먼저 검증하고 손상이면 포인터를 지워 baseline 경로로 밀어낸다.
+      - name: Verify restored registry consistency (손상 시 baseline으로 재부트스트랩)
         run: |
-          if [ -z "$(ls -A data/drift_monitor/raw 2>/dev/null)" ]; then
+          PYTHONPATH=src python -c "
+          import pathlib
+          from etchpipe.retrain import execute
+
+          try:
+              ckpt = execute.current_champion_ckpt()
+              print(f'champion 아티팩트 확인됨: {ckpt}')
+          except RuntimeError as exc:
+              print(f'::warning::캐시 손상/무결성 불일치 감지({exc}) — champion 포인터 초기화, baseline으로 재부트스트랩')
+              (pathlib.Path('registry') / 'current').unlink(missing_ok=True)
+          "
+
+      - name: Run drift sim if monitor raw cache incomplete
+        id: run_monitor_sim
+        run: |
+          # 2026-12-10 보완: "비어있지 않음"만 보던 예전 체크는 시뮬레이션이 10개 중
+          # 일부만 돌고 죽어도(잡 타임아웃 등) "적중"으로 영구 고착될 위험이 있었다
+          # [확인, 코드 리뷰] — meta.json이 있는(=완료된) 레시피 수를 직접 센다
+          # (run_drift_sim.py 자신의 재시작 판정과 동일 기준, N_MONITOR=10).
+          have=$(find data/drift_monitor/raw -maxdepth 2 -name meta.json 2>/dev/null | wc -l)
+          if [ "$have" -lt 10 ]; then
             python scripts/run_drift_sim.py
           else
-            echo "캐시 적중 — 드리프트 모니터링 raw 재사용(configs/sim/live.yaml 변경 없음)"
+            echo "캐시 적중 — 드리프트 모니터링 raw 10개 전부 재사용(configs/sim/live.yaml 변경 없음)"
           fi
 
       - name: Run drift monitor (champion은 레지스트리에서 동적 조회, ADR-0010)
@@ -81,30 +116,42 @@ jobs:
       # 구현에서 빠뜨려 `triggered=true`가 뜨는 순간 `FileNotFoundError`로 죽는 구조
       # 였다. `triggered`일 때만 복원/생성(평소엔 불필요한 2~6시간 재시뮬레이션을
       # 피함).
-      - name: Cache drift training data (data/drift) — only when retraining
+      - name: Restore drift training data cache (data/drift) — only when retraining
         if: steps.drift.outputs.triggered == 'true'
-        uses: actions/cache@v4
+        uses: actions/cache/restore@v4
         with:
           path: data/drift
           key: drift-train-data-${{ hashFiles('configs/sim/live.yaml') }}
 
-      - name: Generate drift training data if cache missed
+      - name: Generate drift training data if cache incomplete
         if: steps.drift.outputs.triggered == 'true'
+        id: gen_drift_train
         run: |
-          if [ -z "$(ls -A data/drift/raw 2>/dev/null)" ]; then
+          # 2026-12-10 보완: 모니터링 캐시와 같은 이유로 "완료 60개"를 직접 센다
+          # (train 40+val 10+golden_drift 10, DriftState 기본값).
+          have=$(find data/drift/raw -maxdepth 2 -name meta.json 2>/dev/null | wc -l)
+          if [ "$have" -lt 60 ]; then
             python scripts/run_drift_data_gen.py
           else
-            echo "캐시 적중 — drift 학습 데이터(data/drift) 재사용(live.yaml 변경 없음)"
+            echo "캐시 적중 — drift 학습 데이터 60개 전부 재사용(live.yaml 변경 없음)"
           fi
 
       # 2026-11-25 보완: 게이트 C(val-40 재확인, gate_a_ok+physics_ok일 때만 실행)는
       # 원본 400개 데이터셋(`data/raw`+`data/processed/4b8c0ce1bc98`+`data/splits.json`)
       # 을 요구한다. 400개를 ViennaPS로 처음부터 다시 돌리는 건 현실적으로 불가능
-      # (W3-04 당시 실측 2.6일) — 대신 이미 공개된 GitHub Release(`data-v1-n400`
-      # 태그, `etch-raw-n400.zip`)에서 raw를 받는다[확인, 2026-11-25 — 자산 구조 직접
-      # 확인: `<run_id>/meta.json`+`recipes.json`, 400개 전부 포함]. 이 자산은 W3-12
-      # 버그 수정 전 버전(ADR-0007)이지만 그 버그는 OOD 레시피만 건드렸고 게이트
-      # C는 OOD를 전혀 안 쓴다(`val` 분할만, `_val40_run_ids`) — 이 용도엔 무관.
+      # (W3-04 당시 실측 2.6일) — 대신 이미 공개된 GitHub Release에서 raw를 받는다.
+      #
+      # [확인, 2026-12-10] 기존 `data-v1-n400`/`etch-raw-n400.zip` 자산은
+      # dataset_hash를 절대 재현하지 못하는 결함이 있었다 — compute_dataset_hash가
+      # train/val/test뿐 아니라 ood 포함 400개 전부의 params_hash를 해시하는데,
+      # 그 자산은 W3-12 수정 전 OOD 12건(ood0004,07,08,09,10,12,13,14,15,17,18,19)의
+      # params_hash를 그대로 담고 있어 로컬 data/raw(수정 후)와 절대 일치하지 않음
+      # (실측: 구자산 ETL → d36013b016bd, 로컬 raw ETL → 4b8c0ce1bc98). 게이트 C
+      # 자체(val 분할만 사용)엔 무관하지만 아래 해시 재확인 스텝은 항상 실패했다.
+      # → `data-v1.1-n400` 태그(`etch-raw-n400-v1.1.zip`, 자산 표시 라벨은
+      # `etch-raw-n400.zip`)로 재업로드해 해결[확인, 2026-12-11 — 다운로드 후
+      # 동일 ETL로 4b8c0ce1bc98 재현 검증 완료]. 기존 `data-v1-n400` 태그는
+      # ADR-0007 결정에 따라 보존(불변)하고 건드리지 않음.
       - name: Restore original dataset cache (data/raw)
         if: steps.drift.outputs.triggered == 'true'
         uses: actions/cache/restore@v4
@@ -117,16 +164,23 @@ jobs:
 
       - name: Download+process original dataset if cache missed
         if: steps.drift.outputs.triggered == 'true'
+        id: seed_dataset
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          if [ -n "$(ls -A data/raw 2>/dev/null)" ]; then
-            echo "캐시 적중 — 원본 400개 데이터셋(data/raw) 재사용"
+          # 2026-12-10 코드 리뷰 보완: 이전엔 data/raw가 비어있지 않음만 보고
+          # "적중"으로 판정했다 — ETL이 중간에 실패해도(아래) data/raw만 저장되는
+          # 경우 "완료"로 오판해서 이후 모든 실행이 영구적으로 data/processed 없이
+          # 돌 위험이 있었다[확인, 코드 리뷰]. 지금은 세 가지가 전부 있어야 "적중"
+          # 으로 보고, 하나라도 없으면 처음부터 다시 받는다(zip 재다운로드는 매번
+          # 42MB라 가벼움 — 이미 있는 data/raw에 겹쳐 풀어도 안전, 같은 내용).
+          if [ -d "data/processed/4b8c0ce1bc98" ] && [ -f "data/splits.json" ] && [ -n "$(ls -A data/raw 2>/dev/null)" ]; then
+            echo "캐시 적중 — 원본 400개 데이터셋(data/raw+processed+splits) 재사용"
             exit 0
           fi
-          gh release download data-v1-n400 \
+          gh release download data-v1.1-n400 \
             --repo code5312/Automation-Project-etch-AI \
-            -p "etch-raw-n400.zip" -O etch-raw-n400.zip
+            -p "etch-raw-n400-v1.1.zip" -O etch-raw-n400.zip
           mkdir -p data/raw
           unzip -q etch-raw-n400.zip -d data/raw
           rm etch-raw-n400.zip data/raw/recipes.json
@@ -154,8 +208,12 @@ jobs:
         if: steps.drift.outputs.triggered == 'true'
         run: python -m etchpipe.retrain run
 
+      # 2026-12-10 보완: 캐시 키(`original-dataset-v1`)가 고정·불변이라, 위
+      # seed_dataset 스텝이 중간에 실패한 "부분 상태"를 여기서 저장해버리면 다음
+      # 실행부터 영원히 그 불완전한 상태를 "캐시 적중"으로 오판한다 — 그 스텝이
+      # 실제로 성공했을 때만(또는 이번 실행에 애초에 필요 없었을 때만) 저장한다.
       - name: Save original dataset cache (seeded above from GitHub Release on first run)
-        if: always()
+        if: steps.drift.outputs.triggered != 'true' || steps.seed_dataset.outcome == 'success'
         uses: actions/cache/save@v4
         with:
           path: |
@@ -164,8 +222,26 @@ jobs:
             data/splits.json
           key: original-dataset-v1
 
+      # 2026-12-10 보완: 같은 이유(불변 키에 부분 상태를 저장하면 영구 고착) —
+      # run_monitor_sim이 실제로 성공했을 때만 저장(이미 10개 전부 있어 스킵한
+      # 경우도 그 스텝 자체는 success).
+      - name: Save drift-monitor raw cache (완료분만)
+        if: steps.run_monitor_sim.outcome == 'success'
+        uses: actions/cache/save@v4
+        with:
+          path: data/drift_monitor
+          key: drift-monitor-raw-${{ hashFiles('configs/sim/live.yaml') }}
+
+      - name: Save drift training data cache (완료분만 — 재학습용 60개)
+        if: steps.drift.outputs.triggered == 'true' && steps.gen_drift_train.outcome == 'success'
+        uses: actions/cache/save@v4
+        with:
+          path: data/drift
+          key: drift-train-data-${{ hashFiles('configs/sim/live.yaml') }}
+
       # 항상 저장 — 중간에 실패해도(게이트 BLOCK 포함) history.jsonl 등 진행 상황을
-      # 다음 실행이 이어받게 한다.
+      # 다음 실행이 이어받게 한다. 손상된 상태를 복원했을 때의 자동 복구는 위
+      # "Verify restored registry consistency" 스텝이 담당(여기서는 그대로 저장만).
       - name: Save registry/runs state cache
         if: always()
         uses: actions/cache/save@v4

@@ -727,8 +727,29 @@ v1.0 이후 코드 조사로 확인된 구체적 공백 6건. MSA 등 구조 전
   없음)는 GitHub Release(`data-v1-n400`, `etch-raw-n400.zip`, 실제 다운로드해
   구조 확인)에서 자동 다운로드+ETL로 수정 — W3-12 버그(OOD만 영향)는 게이트 C가
   `val` 분할만 써서 무관함을 재확인, 해시 불일치 시 `::error::`로 명시적 실패.
-  **스케줄 워크플로우 실제 실행은 미확인**(다음 `workflow_dispatch` 수동 1회로
-  재확인 필요). 증거:
+  **2026-12-10 코드 리뷰 보완 7건(`/code-review high`, 사용자 요청 — 푸시·수동
+  테스트 전 정적 리뷰 먼저)**: 캐시 불변 키에 부분 실패가 영구 고착되는 문제(세
+  캐시 전부 restore/save 분리+완료조건 강화), 레지스트리 캐시 부분 손실 시
+  크래시 루프(복원 후 검증 스텝 추가), champion 레거시 매핑 중복(`inference.py`
+  `_ARTIFACT_PATHS` 공용화), 무결성 검증 누락(SHA-256 추가), 빈 문자열 `model_id`
+  엣지케이스, `make_gate_fn` 기본값 함정(필수 인자화) 수정 — 동시 실행 캐시
+  경합 1건은 트레이드오프 상의 필요해 한계로만 문서화. 테스트 6건(기존 4건
+  재작성+신규 2건) PASS, ruff 클린. **2026-12-10 실행으로 확인된 결함, 2026-12-11
+  해결**: `data/raw` GitHub Release 자동 다운로드 경로(앞선 "3차 보완")가 로컬
+  드라이런 실행 결과 당시 자산(`data-v1-n400`/`etch-raw-n400.zip`)으로는 **항상
+  실패함**을 발견 — 그 자산의 OOD 12개가 W3-12 수정 전 값이라 `dataset_hash`가
+  `4b8c0ce1bc98`와 절대 일치하지 않았다(로컬 raw로는 정확히 재현됨, 교차검증
+  완료 — "OOD는 게이트 C에 무관"은 평가 결과 관점에선 맞지만 해시 재현 관점에선
+  틀렸음이 실행으로 드러남). `AskUserQuestion`으로 제시한 대안 중 사용자가
+  **Release 자산 재업로드**를 선택 — 로컬 raw(수정 후) 400개를 재패키징해 사용자가
+  직접 새 불변 태그 `data-v1.1-n400`(`etch-raw-n400-v1.1.zip`)으로 업로드(ADR-0007
+  "실행 주체" 원칙상 실제 업로드는 사용자 직접 수행, Claude는 자산 준비·업로드 전
+  검증만 — 업로드 전 격리 디렉터리에서 재현 검증: `dataset_hash=4b8c0ce1bc98`
+  일치, ETL 582.3초). 업로드 완료 확인(`gh release view`, 자산 state=uploaded)
+  후 워크플로우를 새 태그/자산으로 갱신, 기존 `data-v1-n400`은 보존·미변경. 즉
+  Gate C 자동 복구 경로는 이제 올바른 자산을 가리킨다. **단, 실제 GitHub Actions
+  환경에서의 스케줄/수동 워크플로우 실행 자체는 여전히 미확인**(다음
+  `workflow_dispatch` 수동 1회로 재확인 필요 — 로컬 드라이런으로만 검증됨). 증거:
   `reports/evidence/W9-06_drift_retrain_auto_trigger.md`,
   `docs/adr/0010-drift-retrain-auto-trigger.md`.
 

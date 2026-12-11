@@ -123,7 +123,7 @@ def main() -> int:
             make_fine_tune_fn(state, champion_norm, out_root=DEMO_ROOT / "runs", device=device),
             fine_tune_sec_by_attempt,
         ),
-        _timed(make_gate_fn(state), gate_sec_by_attempt),
+        _timed(make_gate_fn(state, champion_ckpt=CHAMPION_CKPT), gate_sec_by_attempt),
         regenerate_fn=_make_scaled_regenerate_fn(state, n_train),
     )
     total_sec = time.time() - pipeline_t0

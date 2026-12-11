@@ -124,7 +124,133 @@ dataset if cache missed" 스텝 추가 — 캐시 미스일 때만 다운로드+
 부재) `::error::`로 명시적 실패(조용히 틀린 채 넘어가지 않음). 검증 다운로드는
 스크래치패드에서만 수행하고 삭제, 프로젝트 데이터 디렉터리는 건드리지 않음.
 
-## 6. 미확인 / 다음 확인 필요
+## 6. 2026-12-10 코드 리뷰 보완(`/code-review high ea34cac..HEAD`, 사용자 요청)
+
+푸시·수동 `workflow_dispatch` 테스트 전에 정적 코드 리뷰부터 하기로 사용자가 결정
+(시간 제약 없음, 코드/워크플로우 전체를 먼저 보고 CI에서 같은 버그를 수시간 뒤
+발견하는 비용을 피하려는 목적). 8건 발견, 전부 검토 후 7건 실제 수정, 1건(동시
+실행 캐시 경합)은 트레이드오프 상의가 필요해 한계로만 문서화(ADR-0010 참고).
+
+리뷰어가 직접 재실행한 기존 테스트 28건 PASS 확인(레지스트리 3건+champion 조회
+4건+test_execute.py+test_inference.py) — 리뷰 시작 시점 기준.
+
+수정 내역(상세 근거는 ADR-0010 "2026-12-10 코드 리뷰 보완" 참고):
+
+1. **캐시 불변 키 + 부분 실패 영구 고착**[확인] — `data/raw`/`data/drift_monitor`/
+   `data/drift` 세 캐시 전부 restore/save 분리, 적중 판정을 "완료 조건"(개수·
+   디렉터리 존재 전부 확인)으로 강화, 저장도 생성 스텝이 `success`했을 때만.
+   `.github/workflows/drift-retrain-schedule.yml` 전면 수정(23→26 스텝).
+2. **레지스트리 캐시 부분 손실 시 크래시 루프 위험**[제안] — 복원 직후
+   `current_champion_ckpt()`를 미리 호출해 검증하는 신규 스텝(`Verify restored
+   registry consistency`) 추가, 실패하면 `registry/current`를 지워 baseline으로
+   재부트스트랩.
+3. **champion 레거시 매핑 중복**[확인] — `execute.py`가 `inference.py::
+   _ARTIFACT_PATHS`를 공용으로 import하도록 교체(전엔 `{"mgn_tuned_ep2":
+   CHAMPION_CKPT}`를 따로 하드코딩).
+4. **무결성 검증 누락**[확인] — `current_champion_ckpt()`에 `reg.verify_artifact`
+   (SHA-256) 추가 — `serve/inference.py::load_champion`과 동일 신뢰 기준.
+5. **빈 문자열 `model_id` 엣지케이스**[확인] — `if model_id is None` → `if not
+   model_id`로 교체(`inference.py`와 동일 패턴).
+6. **`make_gate_fn` 기본 파라미터가 옛 baseline**[확인, 현재는 무해했지만 함정] —
+   기본값 제거, 필수 인자화. 유일한 다른 호출부 `scripts/run_retrain_demo.py`는
+   `champion_ckpt=CHAMPION_CKPT`를 명시적으로 넘기도록 수정(동작 동일, 암묵적
+   기본값 의존만 제거).
+7. **동시 실행 캐시 경합**[제안, 미해결] — `concurrency:` 그룹을 걸면 "콜드런이
+   길면 다음 스케줄이 건너뛰어진다"는 새 트레이드오프가 생겨, 이번엔 고치지 않고
+   ADR-0010 "명시적으로 인정하는 한계" 5번으로 문서화만 함.
+
+테스트: `tests/unit/test_execute_champion_resolution.py` 기존 4건을
+`reg.register()`(카드까지 생성, 실제 운영 경로와 동일하게) 기반으로 재작성 +
+신규 2건(`falls_back_when_champion_pointer_is_empty`,
+`raises_on_integrity_mismatch`) 추가 — 총 6건.
+
+```
+$ python -m ruff check src/etchpipe/retrain/execute.py scripts/run_retrain_demo.py \
+    tests/unit/test_execute_champion_resolution.py
+All checks passed!
+$ PYTHONPATH=src python -m pytest tests/unit/test_execute_champion_resolution.py \
+    tests/unit/test_registry.py tests/unit/test_inference.py -q
+27 passed in 20.04s
+```
+
+`tests/unit/test_execute.py`/`test_execute_fine_tune.py`/`test_monitor.py`(torch
+경로 포함, 더 무거움) 회귀 확인은 실행 중[미확인 — 백그라운드 실행, 완료 시
+갱신].
+
+워크플로우 YAML은 PyYAML로 재파싱해 26개 스텝·각 스텝의 `if`/`id`가 의도대로
+들어갔는지 구조 확인(`drift.outputs.triggered`/`seed_dataset.outcome`/
+`run_monitor_sim.outcome`/`gen_drift_train.outcome` 네 조건 전부 출력으로
+직접 확인) — 실행은 하지 않음[확인, 정적 검증만].
+
+## 7. 2026-12-10 실행 확인 — `data/raw` 자동 다운로드 경로가 실제로는 항상 실패함(결함 발견)
+
+로컬 드라이런으로 §5의 "Release 자산 → ETL → `4b8c0ce1bc98` 재현" 가정을 실제로
+실행해 검증한 결과, **틀렸다는 게 확인됐다**[확인, 2026-12-10 — 아래 실제 실행
+결과]:
+
+1. 다운로드한 Release 자산(`etch-raw-n400.zip`)을 스크래치 디렉터리에서 ETL
+   → `dataset_hash=d36013b016bd` (기대값 `4b8c0ce1bc98`와 다름).
+2. 로컬 `data/raw`(프로젝트 실제 데이터, 읽기만 함, 출력은 스크래치)를 **같은**
+   `splits.json`·ETL 코드로 돌림 → `dataset_hash=4b8c0ce1bc98` (기대값과 일치,
+   597초) — ETL 코드·환경 자체는 결정론대로 정확히 동작함을 확인.
+3. 두 raw 디렉터리의 `meta.json["params_hash"]`를 run_id 400개 전부 직접 비교 →
+   **정확히 OOD 12개**(`ood0004,07,08,09,10,12,13,14,15,17,18,19`)만 다르고, 나머지
+   388개(train 300+val 40+test 40, 그리고 나머지 OOD 8개)는 전부 동일.
+
+**결론**: "W3-12는 OOD만 건드렸고 게이트 C는 OOD를 안 쓴다"는 §5의 판단은 **데이터
+정합성 관점에선 맞다**(게이트 C가 실제로 읽는 val 그래프는 어느 쪽 raw로 ETL해도
+내용이 같다) — 하지만 `etl.py::compute_dataset_hash`는 `process_dataset`을 통해
+**분할 구분 없이 400개 run_id 전체**의 `params_hash`를 묶어 해시를 낸다
+(`run_ids = sorted({rid for group in splits.values() for rid in group})`,
+OOD 포함). 그래서 OOD 12개의 값이 다른 것만으로도 전체 `dataset_hash`가 달라져,
+`.github/workflows/drift-retrain-schedule.yml`의 "Download+process original
+dataset if cache missed" 스텝은 **매번** `data/processed/4b8c0ce1bc98`를 만들지
+못하고 `::error::` 가드에 걸려 실패한다 — 조용히 틀리진 않지만(가드는 의도대로
+동작), Gate C 경로 자체가 이 상태로는 한 번도 통과할 수 없다. §5("2026-11-25
+3차 보완")에서 "[확인]"으로 표기했던 "이 용도엔 무관" 판단은 **해시 재현 가능성
+에 대해서는 틀렸다**로 정정한다 — 실행 없이 코드만 추적해 내린 판단의 공백이
+실제 실행으로 드러난 사례.
+
+고치지 않음(사용자 결정 필요 — 외부 서비스 쓰기 또는 인터페이스/해시 규칙 변경이라
+CLAUDE.md 규칙상 임의로 진행할 수 없음):
+- Release 자산을 W3-12 수정 후 raw로 재업로드(외부 서비스 쓰기, ADR-0007 범위상
+  사용자 승인 필요).
+- `compute_dataset_hash`/`process_dataset`이 해시 계산에서 OOD를 제외하도록 변경
+  (해시 규칙 변경, CLAUDE.md 작업규칙 6 — ADR 선행 필요, 기존 `4b8c0ce1bc98` 자체도
+  이 규칙 아래 계산된 값이라 파급 범위 재검토 필요).
+- 워크플로우가 하드코딩된 `4b8c0ce1bc98` 대신 ETL이 실제로 계산한 해시를 동적으로
+  쓰도록 변경(`execute.py::VAL40_GRAPHS_ROOT` 쪽 인터페이스 변경, 역시 ADR 필요).
+
+### 7.1. 2026-12-11 해결 — Release 자산 재업로드[확인]
+
+사용자가 `AskUserQuestion`으로 제시한 네 가지 대안 중 **"Release 자산 재업로드
+(외부 서비스 쓰기)"**를 선택. ADR-0007 "실행 주체" 결정에 따라 실제 업로드는
+Claude가 아닌 사용자가 직접 수행 — Claude는 자산 준비·검증까지만 담당.
+
+절차:
+1. 로컬 `data/raw`(W3-12 수정 후)에서 `splits.json` 공식 400개 run_id의
+   `meta.json`+`snapshots/*.vtp`와 `data/recipes.json`(400개)을 격리된 스테이징
+   디렉터리로 복사(비공식 잔여 디렉터리 13개 제외).
+2. `zipfile` 모듈로 패키징 → `etch-raw-n400-v1.1.zip`(7287개 파일,
+   42,129,060 bytes — 원본 42,061,104 bytes와 유사, 400개 중 12개 레시피만
+   내용이 다르므로 예상된 크기).
+3. **업로드 전 검증**: 새 zip을 별도 격리 디렉터리에 풀고 `gen_splits.py`로
+   `splits.json` 재생성 후 `process_dataset` 재실행 → `dataset_hash=4b8c0ce1bc98`
+   정확히 재현(ETL 582.3초) — 기대값과 일치 확인.
+4. 사용자가 직접 `gh release create data-v1.1-n400 ...`로 업로드 실행, 완료 후
+   `gh release view data-v1.1-n400 --json tagName,assets`로 확인[확인,
+   2026-12-11 — 자산 `etch-raw-n400-v1.1.zip`, 42,129,060 bytes, sha256 digest
+   존재, state=uploaded]. 기존 `data-v1-n400` 태그는 ADR-0007 결정 2(버전
+   불변성)에 따라 보존, 변경하지 않음.
+5. `.github/workflows/drift-retrain-schedule.yml`의 "Download+process original
+   dataset if cache missed" 스텝을 `data-v1.1-n400`/`etch-raw-n400-v1.1.zip`을
+   가리키도록 갱신(기존 `data-v1-n400`/`etch-raw-n400.zip` 참조 제거).
+
+남은 미확인: 이 변경이 실제 GitHub Actions 환경(`workflow_dispatch` 수동 실행)
+에서도 그대로 동작하는지는 아직 실행해 보지 않음 — 로컬 드라이런(격리 디렉터리,
+동일 다운로드+ETL 절차)으로만 검증됨.
+
+## 8. 미확인 / 다음 확인 필요
 
 - **스케줄 워크플로우 자체의 실제 실행은 미확인**[미확인] — `workflow_dispatch`로
   수동 1회 실행해 (a) 네 캐시(모니터링/재학습용 drift/원본 400개/registry)의

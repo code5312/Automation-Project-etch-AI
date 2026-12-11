@@ -43,17 +43,27 @@ def current_champion_ckpt() -> pathlib.Path:
     `CHAMPION_CKPT`(최초 baseline, `mgn_tuned_ep2`) 상수를 `run()`이 그대로 썼던 걸
     교체(한 번이라도 자동 재학습이 승격되면 `run()`은 그 뒤로도 영원히 구버전
     baseline에서만 미세조정했다 — W9-06 설계 중 발견). `serve/inference.py::
-    load_champion`과 같은 해석 규칙(`registry.resolve_artifact_path`) 공유.
-    레지스트리에 champion이 전혀 없으면(최초 부트스트랩 전) `CHAMPION_CKPT`로 후퇴."""
+    load_champion`과 같은 해석 규칙(`registry.resolve_artifact_path`)·같은 레거시
+    매핑(`_ARTIFACT_PATHS`)·같은 SHA-256 무결성 검증을 공유한다[확인, 2026-12-10
+    코드 리뷰 보완 — 이전엔 매핑을 여기 따로 `{"mgn_tuned_ep2": CHAMPION_CKPT}`로
+    하드코딩해 두 파일이 갈라질 위험이 있었고(W7-01이 고치려던 바로 그 패턴),
+    무결성 검증도 없어 서빙과 재학습이 같은 champion에 다른 신뢰 기준을 적용했다].
+    레지스트리에 champion이 전혀 없거나 포인터가 빈 문자열이면(최초 부트스트랩
+    전, 또는 강제 종료로 끊긴 쓰기) `CHAMPION_CKPT`로 후퇴."""
     from etchpipe.registry.registry import Registry, resolve_artifact_path
+    from etchpipe.serve.inference import _ARTIFACT_PATHS
 
     reg = Registry(REPO_ROOT / "registry")
     model_id = reg.current_champion()
-    if model_id is None:
+    if not model_id:
         return CHAMPION_CKPT
-    path = resolve_artifact_path(model_id, {"mgn_tuned_ep2": CHAMPION_CKPT}, RETRAIN_RUNS_ROOT)
+    path = resolve_artifact_path(model_id, _ARTIFACT_PATHS, RETRAIN_RUNS_ROOT)
     if path is None or not path.is_file():
         raise RuntimeError(f"레지스트리 champion({model_id})의 아티팩트를 찾을 수 없음: {path}")
+    if not reg.verify_artifact(model_id, path):
+        raise RuntimeError(
+            f"레지스트리 champion({model_id}) 무결성 검증 실패(SHA-256 불일치): {path}"
+        )
     return path
 
 
@@ -255,10 +265,16 @@ def _val40_run_ids() -> list[str]:
     return json.loads(VAL40_SPLITS_PATH.read_text())["val"]
 
 
-def make_gate_fn(state: DriftState, champion_ckpt: pathlib.Path = CHAMPION_CKPT):
+def make_gate_fn(state: DriftState, champion_ckpt: pathlib.Path):
     """ADR-0005 — 관문 A(결정3, 레시피별 깊이·CD·롤아웃 3조건 통과율) + 물리(ADR-0004
     결정4, 변경 없음) + 관문 C(결정4, 윌콕슨 IoU 회귀·HD95 악화·val 40 재확인) — **관문
     B(개선 검정)는 범위 제외**(ADR 재결정, "정기 재학습" 코드패스 없음).
+
+    `champion_ckpt`는 필수 인자다[확인, 2026-12-10 코드 리뷰 보완 — 전엔 기본값이
+    고정 baseline(`CHAMPION_CKPT`)이라, 호출부가 실수로 안 넘기면 조용히 구버전
+    champion과 비교하게 되는 함정이 있었다(현재 유일한 다른 호출부인
+    `run_retrain_demo.py`는 의도적으로 baseline 고정을 쓰므로 그 값을 명시적으로
+    넘기도록 수정)].
 
     챔피언은 이 게이트 함수가 재학습 루프 전체(최대 4회 시도)에서 재사용되는 동안
     바뀌지 않으므로, 챔피언의 드리프트셋 IoU·HD95는 **클로저 생성 시 한 번만** 계산해
