@@ -653,31 +653,105 @@ v1.0 이후 코드 조사로 확인된 구체적 공백 6건. MSA 등 구조 전
 해결될 문제가 아님, 2026-11-23 판단). 인터페이스를 바꾸는 항목은 ADR 선행(CLAUDE.md
 규칙 6), 운영 스크립트만 추가하는 항목은 ADR 없이 바로 진행.
 
-- [ ] W9-01 데이터 생애주기 정리 스크립트 — 실패한 재학습 시도 체크포인트
+- [x] W9-01 데이터 생애주기 정리 스크립트 — 실패한 재학습 시도 체크포인트
   (`runs/retrain/attemptN_*`, `history.jsonl`엔 기록되지만 승격 안 되면 디스크에
   고아로 남음, `registry.py::register` 참조) 및 드리프트 확장으로 쌓이는
   `data/drift/processed/<hash>/`를 정리. 인터페이스 변경 없음(레지스트리 기존
-  API만 읽음), ADR 불필요.
-- [ ] W9-02 데이터 버전·백업 정책 ADR — 외부 배포본(GitHub Release `data-v1-n400`,
+  API만 읽음), ADR 불필요. `scripts/cleanup_retrain_artifacts.py`(dry-run 기본,
+  `--apply`로만 실제 삭제, 진행 중 루프 보호용 나이 가드) + 단위테스트 7개 PASS
+  (`etchpipe` 패키지 비의존, 로컬 바로 실행). 실제 저장소 dry-run: attempt 고아
+  1건(`attempt1_1794510586`, 이미 승격되어 model.pt 빠진 빈 껍데기) 발견, 드리프트
+  고아는 0건(expand_train 아직 한 번도 안 불림). **`--apply` 실제 삭제 완료
+  (2026-11-24, 사용자 확인 후)** — attempt 고아 1건 제거, 레지스트리/챔피언 포인터
+  영향 없음 확인. 증거: `reports/evidence/W9-01_cleanup_script.md`.
+- [x] W9-02 데이터 버전·백업 정책 ADR — 외부 배포본(GitHub Release `data-v1-n400`,
   Hugging Face) 재업로드 기준을 사전에 문서화(W8-03에서 사용자가 재업로드
-  결정→반전한 사례 재발 방지).
-- [ ] W9-03 ADR + 구현: 재학습 루프 베스트 체크포인트 선택 — `retrain/execute.py::
+  결정→반전한 사례 재발 방지). **ADR-0007 승인 완료** — 재업로드 검토 트리거 3종
+  (물리적 무결성 버그·split 전체 영향·게이트 판정 영향), 외부 태그 불변+신규 버전
+  추가 방식, raw 재생성 시 로컬 백업, 실행은 항상 사용자 직접(Claude는 판단·제안만).
+  코드 변경 없음(정책 문서), `docs/data_card.md` §4에 참조 추가. 증거:
+  `reports/evidence/W9-02_data_version_backup_policy.md`,
+  `docs/adr/0007-data-version-backup-policy.md`.
+- [x] W9-03 ADR + 구현: 재학습 루프 베스트 체크포인트 선택 — `retrain/execute.py::
   make_fine_tune_fn`의 `fine_tune_fn`이 마지막 에폭 가중치를 무조건 저장하는 문제
   (검증 손실 기반 선택 없음, `train_main.py::run_training()`엔 이미 있는 패턴).
   데모에서 attempt 3(에폭 10~15)의 깊이오차가 attempt 1보다 악화된 현상의 원인으로
-  2026-11-17 진단됨.
-- [ ] W9-04 ADR + 구현: 재학습 루프 GPU 지원 — `fine_tune_fn`의 하드코딩된
+  2026-11-17 진단됨. **ADR-0006 승인·구현 완료** — 매 에폭 `state.splits["val"]`로
+  검증 손실을 재 최저 에폭의 state_dict를 저장(val 없으면 기존처럼 마지막 에폭으로
+  후퇴). `fine_tune_fn` 외부 시그니처 불변이라 `loop.py`/`run()` 등 호출부 변경
+  불필요. 단위테스트 2건(`load_model_a`/`train_one_epoch`/`evaluate` 몽키패치,
+  physicsnemo 불필요) PASS, ruff 클린. **실제 MeshGraphNet·실제 드리프트 데이터로의
+  통합 실행은 미확인**(로컬 physicsnemo/torch_scatter 미설치, Docker 데몬 미기동 —
+  Docker 환경에서 재확인 필요). 증거:
+  `reports/evidence/W9-03_best_checkpoint_selection.md`,
+  `docs/adr/0006-retrain-loop-best-checkpoint-selection.md`.
+- [x] W9-04 ADR + 구현: 재학습 루프 GPU 지원 — `fine_tune_fn`의 하드코딩된
   `device="cpu"`(`execute.py:130`)를 파라미터화, `run()`/`run_retrain_demo.py`까지
   반영. 팀원 실측(RTX A5000, 92.9배, `reports/evidence/W8-09_gpu_feasibility.md`)이
-  근거.
-- [ ] W9-05 ADR(팀 합의 필요): 재학습 시도 간 누적 학습 여부 — 현재
-  `retrain/loop.py::run_retrain_loop`는 매 시도가 원본 `champion_ckpt`에서 재시작
-  (이전 시도 이어받지 않음). 설계 의도(ADR-0002 에스컬레이션 단계 독립 가정)인지
-  재검토 — 바꿀지 유지할지 합의 전까지 구현 보류.
-- [ ] W9-06 ADR + 구현: 드리프트 감지→재학습 자동 트리거 — 지금은
+  근거. **ADR-0008 승인·구현 완료** — `make_fine_tune_fn(..., device="cpu")`
+  선택 인자 추가(기본값으로 기존 동작 불변), `load_model_a`/`train_one_epoch`/
+  `evaluate`에 그대로 전달, 체크포인트는 device와 무관하게 항상 CPU 텐서로 저장.
+  `--device {cpu,cuda}` CLI 플래그(`__main__.py`), `DEVICE` 환경변수(`run_retrain_demo.py`,
+  CI 워크플로우는 GPU 없는 러너라 변경 없음). 게이트 평가 경로는 범위 제외(CPU 고정
+  유지). 단위테스트 3건(배선 검증 포함) PASS, ruff 클린. **실제 GPU 호스트 통합
+  실행은 미확인**(로컬 GPU 없음, Docker 데몬 미기동 — GPU 환경에서 재확인 필요).
+  증거: `reports/evidence/W9-04_retrain_gpu_device.md`,
+  `docs/adr/0008-retrain-loop-gpu-device-param.md`.
+- [x] W9-05 ADR: 재학습 시도 간 누적 학습 여부 — 현재 `retrain/loop.py::
+  run_retrain_loop`는 매 시도가 원본 `champion_ckpt`에서 재시작(이전 시도 이어받지
+  않음). 설계 의도(ADR-0002 에스컬레이션 단계 독립 가정)인지 재검토. **ADR-0009
+  승인 — 독립 재시작 유지로 결정**(사용자 단독 결정 2026-11-25, 팀 합의 없이 진행
+  — "팀 동의 안해도 돼"). 근거: ①게이트가 거부한 상태 위에 쌓지 않음 ②에스컬레이션
+  표의 단일 변수 비교 구조 보존 ③ADR-0008로 GPU 지원 후 시간 절감 명분 약화
+  ④ADR-0006이 이미 과적합 문제 해소. 코드 변경 없음, `loop.py::run_retrain_loop`
+  독스트링에 결정 근거만 명시. 증거:
+  `reports/evidence/W9-05_independent_restart_decision.md`,
+  `docs/adr/0009-retrain-attempts-independent-restart.md`.
+- [x] W9-06 ADR + 구현: 드리프트 감지→재학습 자동 트리거 — 지금은
   `monitor.py::check_drift()`가 판정만 하고 사람이 수동으로 재학습을 실행
   (`.github/workflows/retrain-demo.yml`도 `workflow_dispatch`만). 스케줄 워크플로우로
-  `check_drift()` 결과를 `retrain.execute.run()` 호출에 연결.
+  `check_drift()` 결과를 `retrain.execute.run()` 호출에 연결. **ADR-0010 승인·구현
+  완료** — 설계 중 선행 문제 2건 발견·해결: ①champion이 `runs/mgn_tuned/model.pt`에
+  하드코딩돼 승격 후에도 구버전만 보던 문제(`resolve_artifact_path` 공용화,
+  `current_champion_ckpt()` 신설, `run()`/`run_drift_monitor.py` 교체) ②GitHub
+  호스팅 러너에 영속 디스크가 없는 문제(`actions/cache`로 registry/runs 상태를
+  "최선 노력" 수준으로 이어감 — 사용자 선택, 두 차례 재확인 후 동일 결정, 캐시
+  LRU 삭제·CI-로컬 레지스트리 분리·콜드런 6시간 타임아웃 위험을 한계로 명시).
+  `.github/workflows/drift-retrain-schedule.yml`(신규, 매주 월요일 cron+수동 트리거).
+  단위테스트 7건(registry 3건+champion 조회 4건) PASS, 기존 serve 테스트 7건 회귀
+  없음, ruff 클린. **2026-11-25 보완 2건(실행 전 코드 리뷰·사용자 지시로 발견·수정)**:
+  ①최초 구현이 `data/drift_monitor`(모니터링용 10개)만 캐시하고 `run()`이 실제로
+  요구하는 재학습용 60개(`data/drift`)·게이트 C용 원본 400개(`data/raw`)를 빠뜨려
+  `triggered=true` 순간 즉시 실패하는 구조였음 — `data/drift`는 캐시+조건부
+  재생성(`run_drift_data_gen.py`)으로 수정. ②`data/raw`(400개, 재생성 스크립트
+  없음)는 GitHub Release(`data-v1-n400`, `etch-raw-n400.zip`, 실제 다운로드해
+  구조 확인)에서 자동 다운로드+ETL로 수정 — W3-12 버그(OOD만 영향)는 게이트 C가
+  `val` 분할만 써서 무관함을 재확인, 해시 불일치 시 `::error::`로 명시적 실패.
+  **2026-12-10 코드 리뷰 보완 7건(`/code-review high`, 사용자 요청 — 푸시·수동
+  테스트 전 정적 리뷰 먼저)**: 캐시 불변 키에 부분 실패가 영구 고착되는 문제(세
+  캐시 전부 restore/save 분리+완료조건 강화), 레지스트리 캐시 부분 손실 시
+  크래시 루프(복원 후 검증 스텝 추가), champion 레거시 매핑 중복(`inference.py`
+  `_ARTIFACT_PATHS` 공용화), 무결성 검증 누락(SHA-256 추가), 빈 문자열 `model_id`
+  엣지케이스, `make_gate_fn` 기본값 함정(필수 인자화) 수정 — 동시 실행 캐시
+  경합 1건은 트레이드오프 상의 필요해 한계로만 문서화. 테스트 6건(기존 4건
+  재작성+신규 2건) PASS, ruff 클린. **2026-12-10 실행으로 확인된 결함, 2026-12-11
+  해결**: `data/raw` GitHub Release 자동 다운로드 경로(앞선 "3차 보완")가 로컬
+  드라이런 실행 결과 당시 자산(`data-v1-n400`/`etch-raw-n400.zip`)으로는 **항상
+  실패함**을 발견 — 그 자산의 OOD 12개가 W3-12 수정 전 값이라 `dataset_hash`가
+  `4b8c0ce1bc98`와 절대 일치하지 않았다(로컬 raw로는 정확히 재현됨, 교차검증
+  완료 — "OOD는 게이트 C에 무관"은 평가 결과 관점에선 맞지만 해시 재현 관점에선
+  틀렸음이 실행으로 드러남). `AskUserQuestion`으로 제시한 대안 중 사용자가
+  **Release 자산 재업로드**를 선택 — 로컬 raw(수정 후) 400개를 재패키징해 사용자가
+  직접 새 불변 태그 `data-v1.1-n400`(`etch-raw-n400-v1.1.zip`)으로 업로드(ADR-0007
+  "실행 주체" 원칙상 실제 업로드는 사용자 직접 수행, Claude는 자산 준비·업로드 전
+  검증만 — 업로드 전 격리 디렉터리에서 재현 검증: `dataset_hash=4b8c0ce1bc98`
+  일치, ETL 582.3초). 업로드 완료 확인(`gh release view`, 자산 state=uploaded)
+  후 워크플로우를 새 태그/자산으로 갱신, 기존 `data-v1-n400`은 보존·미변경. 즉
+  Gate C 자동 복구 경로는 이제 올바른 자산을 가리킨다. **단, 실제 GitHub Actions
+  환경에서의 스케줄/수동 워크플로우 실행 자체는 여전히 미확인**(다음
+  `workflow_dispatch` 수동 1회로 재확인 필요 — 로컬 드라이런으로만 검증됨). 증거:
+  `reports/evidence/W9-06_drift_retrain_auto_trigger.md`,
+  `docs/adr/0010-drift-retrain-auto-trigger.md`.
 
 ---
 

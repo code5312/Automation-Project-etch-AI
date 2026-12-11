@@ -31,7 +31,7 @@ from typing import TYPE_CHECKING
 import numpy as np
 
 from etchpipe.registry.artifacts import model_family, resolve_artifact, verify_bundle
-from etchpipe.registry.registry import Registry
+from etchpipe.registry.registry import Registry, resolve_artifact_path
 
 if TYPE_CHECKING:
     import torch
@@ -65,8 +65,10 @@ def artifact_path_for(model_id: str, runs_root: pathlib.Path | None = None) -> p
 
 
 def _artifact_path_for(model_id: str) -> pathlib.Path | None:
-    candidate = artifact_path_for(model_id)
-    return candidate if model_id in _ARTIFACT_PATHS or candidate.exists() else None
+    # W9-06: 공용 로직으로 교체(`registry.py::resolve_artifact_path`) — `_ARTIFACT_PATHS`/
+    # `_RETRAIN_RUNS_ROOT`는 모듈 전역을 그대로 읽어 넘기므로 기존 monkeypatch 테스트와
+    # 동작 동일(값이 아니라 이름으로 참조해 호출 시점에 다시 읽음).
+    return resolve_artifact_path(model_id, _ARTIFACT_PATHS, _RETRAIN_RUNS_ROOT)
 
 
 class ChampionUnavailable(RuntimeError):

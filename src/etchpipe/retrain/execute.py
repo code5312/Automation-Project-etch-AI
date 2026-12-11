@@ -40,6 +40,35 @@ VAL40_GRAPHS_ROOT = REPO_ROOT / "data" / "processed" / "4b8c0ce1bc98" / "graphs"
 VAL40_SPLITS_PATH = REPO_ROOT / "data" / "splits.json"
 
 
+def current_champion_ckpt() -> pathlib.Path:
+    """ADR-0010/W9-06: 레지스트리의 실제 현재 champion을 동적으로 찾는다 — 이전까지
+    `CHAMPION_CKPT`(최초 baseline, `mgn_tuned_ep2`) 상수를 `run()`이 그대로 썼던 걸
+    교체(한 번이라도 자동 재학습이 승격되면 `run()`은 그 뒤로도 영원히 구버전
+    baseline에서만 미세조정했다 — W9-06 설계 중 발견). `serve/inference.py::
+    load_champion`과 같은 해석 규칙(`registry.resolve_artifact_path`)·같은 레거시
+    매핑(`_ARTIFACT_PATHS`)·같은 SHA-256 무결성 검증을 공유한다[확인, 2026-12-10
+    코드 리뷰 보완 — 이전엔 매핑을 여기 따로 `{"mgn_tuned_ep2": CHAMPION_CKPT}`로
+    하드코딩해 두 파일이 갈라질 위험이 있었고(W7-01이 고치려던 바로 그 패턴),
+    무결성 검증도 없어 서빙과 재학습이 같은 champion에 다른 신뢰 기준을 적용했다].
+    레지스트리에 champion이 전혀 없거나 포인터가 빈 문자열이면(최초 부트스트랩
+    전, 또는 강제 종료로 끊긴 쓰기) `CHAMPION_CKPT`로 후퇴."""
+    from etchpipe.registry.registry import Registry, resolve_artifact_path
+    from etchpipe.serve.inference import _ARTIFACT_PATHS
+
+    reg = Registry(REPO_ROOT / "registry")
+    model_id = reg.current_champion()
+    if not model_id:
+        return CHAMPION_CKPT
+    path = resolve_artifact_path(model_id, _ARTIFACT_PATHS, RETRAIN_RUNS_ROOT)
+    if path is None or not path.is_file():
+        raise RuntimeError(f"레지스트리 champion({model_id})의 아티팩트를 찾을 수 없음: {path}")
+    if not reg.verify_artifact(model_id, path):
+        raise RuntimeError(
+            f"레지스트리 champion({model_id}) 무결성 검증 실패(SHA-256 불일치): {path}"
+        )
+    return path
+
+
 class DriftState:
     """드리프트 데이터(train/val/golden_drift)를 들고 다니며, `expand_train`(2차 시도)이
     train을 늘리면 다시 ETL해 `dataset_hash`/`graphs_root`를 갱신한다.
@@ -108,12 +137,21 @@ class DriftState:
         return n_more
 
 
-def make_fine_tune_fn(state: DriftState, fallback_norm, out_root: pathlib.Path = RETRAIN_RUNS_ROOT):
+def make_fine_tune_fn(
+    state: DriftState,
+    fallback_norm,
+    out_root: pathlib.Path = RETRAIN_RUNS_ROOT,
+    device: str = "cpu",
+):
+    """ADR-0008: `device`("cpu"/"cuda")는 `load_model_a`/`train_one_epoch`/`evaluate`로
+    그대로 전달한다 — 기본값 "cpu"는 전과 100% 동일. 체크포인트는 어느 device로
+    학습했든 항상 CPU 텐서로 저장(아래 `fine_tune_fn` 끝 부분)."""
+
     def fine_tune_fn(champion_ckpt: pathlib.Path, cfg: dict) -> pathlib.Path:
         from etchpipe.eval.eval import load_model_a
-        from etchpipe.train.loop import train_one_epoch
+        from etchpipe.train.loop import evaluate, train_one_epoch
 
-        model, _note, ckpt_norm = load_model_a(champion_ckpt)
+        model, _note, ckpt_norm = load_model_a(champion_ckpt, device=device)
         norm = ckpt_norm or fallback_norm
         model.train()
         optimizer = torch.optim.Adam(model.parameters(), lr=BASE_LR * cfg["lr_mult"])
@@ -125,18 +163,47 @@ def make_fine_tune_fn(state: DriftState, fallback_norm, out_root: pathlib.Path =
         # W7-07: 전체 파이프라인 중 fine-tune 단계가 압도적 병목(실측 92%)이었다 — 같은
         # train_ids의 그래프 npz를 epochs번 그대로 재읽던 것을 에폭 간 공유 캐시로 생략.
         graph_cache: dict = {}
+        # ADR-0006: 마지막 에폭을 무조건 쓰면 과적합 보호가 없다(train_main.py::
+        # run_training()의 ckpt_best.pt 패턴을 포팅) — state.splits["val"]로 매 에폭
+        # 검증 손실을 재고 가장 낮은 에폭의 state_dict를 기억해 둔다.
+        val_ids = state.splits["val"]
+        best_val_loss: float | None = None
+        best_state: dict | None = None
+        best_epoch: int | None = None
         for epoch in range(epochs):
             t0 = time.time()
             loss = train_one_epoch(
                 model, optimizer, state.graphs_root, state.splits["train"],
-                norm=norm, device="cpu", cache=graph_cache,
+                norm=norm, device=device, cache=graph_cache,
             )
-            history.append({"epoch": epoch, "loss": loss, "epoch_time_s": time.time() - t0})
+            entry = {"epoch": epoch, "loss": loss, "epoch_time_s": time.time() - t0}
+            if val_ids:
+                val_loss = evaluate(
+                    model, state.graphs_root, val_ids, norm=norm, device=device,
+                    cache=graph_cache,
+                )
+                entry["val_loss"] = val_loss
+                if best_val_loss is None or val_loss < best_val_loss:
+                    best_val_loss = val_loss
+                    best_epoch = epoch
+                    best_state = {
+                        k: v.detach().to("cpu").clone() for k, v in model.state_dict().items()
+                    }
+            history.append(entry)
+        # val 분할이 비어 있으면(설계상 DriftState는 항상 n_val>0이지만 방어적으로)
+        # 베스트 선택이 불가능하니 마지막 에폭으로 후퇴. ADR-0008: GPU로 학습했어도
+        # 체크포인트는 항상 CPU 텐서로 저장(레지스트리/서빙은 device와 무관하게 읽는다).
+        if best_state is not None:
+            final_state = best_state
+        else:
+            final_state = {k: v.detach().to("cpu").clone() for k, v in model.state_dict().items()}
+        final_epoch = best_epoch if best_epoch is not None else epochs - 1
+
         ckpt_path = out_dir / "model.pt"
         torch.save(
             {
-                "state_dict": model.state_dict(),
-                "epoch": epochs - 1,
+                "state_dict": final_state,
+                "epoch": final_epoch,
                 "mu_n": norm.node_mean.tolist(),
                 "sd_n": norm.node_std.tolist(),
                 "mu_e": norm.edge_mean.tolist(),
@@ -144,7 +211,12 @@ def make_fine_tune_fn(state: DriftState, fallback_norm, out_root: pathlib.Path =
             },
             ckpt_path,
         )
-        (out_dir / "metrics.json").write_text(json.dumps(history, indent=1))
+        (out_dir / "metrics.json").write_text(
+            json.dumps(
+                {"epochs": history, "best_epoch": final_epoch, "best_val_loss": best_val_loss},
+                indent=1,
+            )
+        )
         return ckpt_path
 
     return fine_tune_fn
@@ -217,7 +289,7 @@ def _val40_run_ids() -> list[str]:
 
 def make_gate_fn(
     state: DriftState,
-    champion_ckpt: pathlib.Path = CHAMPION_CKPT,
+    champion_ckpt: pathlib.Path,
     *,
     record_profiles: Callable[[pathlib.Path | None, dict], None] | None = None,
     record_gate_progress: Callable[[dict], None] | None = None,
@@ -225,6 +297,12 @@ def make_gate_fn(
     """ADR-0005 — 관문 A(결정3, 레시피별 깊이·CD·롤아웃 3조건 통과율) + 물리(ADR-0004
     결정4, 변경 없음) + 관문 C(결정4, 윌콕슨 IoU 회귀·HD95 악화·val 40 재확인) — **관문
     B(개선 검정)는 범위 제외**(ADR 재결정, "정기 재학습" 코드패스 없음).
+
+    `champion_ckpt`는 필수 인자다[확인, 2026-12-10 코드 리뷰 보완 — 전엔 기본값이
+    고정 baseline(`CHAMPION_CKPT`)이라, 호출부가 실수로 안 넘기면 조용히 구버전
+    champion과 비교하게 되는 함정이 있었다(현재 유일한 다른 호출부인
+    `run_retrain_demo.py`는 의도적으로 baseline 고정을 쓰므로 그 값을 명시적으로
+    넘기도록 수정)].
 
     챔피언은 이 게이트 함수가 재학습 루프 전체(최대 4회 시도)에서 재사용되는 동안
     바뀌지 않으므로, 챔피언의 드리프트셋 IoU·HD95는 **클로저 생성 시 한 번만** 계산해
@@ -317,9 +395,10 @@ def make_regenerate_fn(state: DriftState):
     return regenerate_fn
 
 
-def run() -> int:
+def run(device: str = "cpu") -> int:
     """`python -m etchpipe.retrain run` — ADR-0002 루프를 실제로 1회 실행하고
-    `reports/evidence/retrain_<ts>.json`에 시도별 로그를 남긴다."""
+    `reports/evidence/retrain_<ts>.json`에 시도별 로그를 남긴다. ADR-0008: `device`는
+    fine-tune 단계에만 적용(게이트 평가는 범위 제외, CPU 고정)."""
     from etchpipe.eval.eval import load_model_a
     from etchpipe.registry.registry import Registry, compute_valid_range
     from etchpipe.retrain.loop import run_retrain_loop
@@ -329,12 +408,14 @@ def run() -> int:
     print(f"  train={len(state.splits['train'])} val={len(state.splits['val'])} "
           f"golden_drift={len(state.splits['golden_drift'])} dataset_hash={state.dataset_hash}")
 
-    _champion_model, _note, champion_norm = load_model_a(CHAMPION_CKPT)
+    champion_ckpt = current_champion_ckpt()  # ADR-0010/W9-06: 고정 baseline 대신 동적 조회
+    print(f"  champion_ckpt={champion_ckpt}")
+    _champion_model, _note, champion_norm = load_model_a(champion_ckpt)
 
     result = run_retrain_loop(
-        CHAMPION_CKPT,
-        make_fine_tune_fn(state, champion_norm),
-        make_gate_fn(state),
+        champion_ckpt,
+        make_fine_tune_fn(state, champion_norm, device=device),
+        make_gate_fn(state, champion_ckpt=champion_ckpt),
         regenerate_fn=make_regenerate_fn(state),
     )
 

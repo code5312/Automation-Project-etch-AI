@@ -11,7 +11,9 @@ REPO_ROOT = Path(__file__).resolve().parents[3]
 def main() -> int:
     parser = argparse.ArgumentParser(prog="python -m etchpipe.retrain")
     sub = parser.add_subparsers(dest="command", required=True)
-    sub.add_parser("run")
+    run_parser = sub.add_parser("run")
+    # ADR-0008: fine-tune 단계만 GPU로 돌릴 수 있게(게이트 평가는 범위 제외, CPU 고정).
+    run_parser.add_argument("--device", default="cpu", choices=["cpu", "cuda"])
     for command, help_text, intake_help in (
         ("run-batch", "Evaluate one ready observation batch", "Directory with raw/ and graphs/"),
         ("etl-batch", "Convert a raw observation batch, then evaluate it", "Directory with raw/"),
@@ -29,7 +31,7 @@ def main() -> int:
     if args.command == "run":
         from etchpipe.retrain.execute import run
 
-        return run()
+        return run(device=args.device)
     if args.command in {"run-batch", "etl-batch"}:
         from etchpipe.retrain.batch import run_batch
 
