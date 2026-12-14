@@ -246,23 +246,61 @@ Claude가 아닌 사용자가 직접 수행 — Claude는 자산 준비·검증�
    dataset if cache missed" 스텝을 `data-v1.1-n400`/`etch-raw-n400-v1.1.zip`을
    가리키도록 갱신(기존 `data-v1-n400`/`etch-raw-n400.zip` 참조 제거).
 
-남은 미확인: 이 변경이 실제 GitHub Actions 환경(`workflow_dispatch` 수동 실행)
-에서도 그대로 동작하는지는 아직 실행해 보지 않음 — 로컬 드라이런(격리 디렉터리,
-동일 다운로드+ETL 절차)으로만 검증됨.
+2026-12-14 실제 GitHub Actions 환경에서 `workflow_dispatch`로 수동 실행해 확인
+완료 — 아래 §9 참고[확인].
 
 ## 8. 미확인 / 다음 확인 필요
 
-- **스케줄 워크플로우 자체의 실제 실행은 미확인**[미확인] — `workflow_dispatch`로
-  수동 1회 실행해 (a) 네 캐시(모니터링/재학습용 drift/원본 400개/registry)의
-  적중·미스 분기, (b) 다운로드+ETL이 실제로 `4b8c0ce1bc98`를 재현하는지, (c)
-  `jq` 트리거 판정, (d) 실제 `retrain.execute.run()` 끝까지 연결이 의도대로
-  동작하는지 다음에 재확인 필요.
+- ~~**스케줄 워크플로우 자체의 실제 실행은 미확인**~~ → 2026-12-14 해결, §9 참고.
 - **GH Actions 캐시의 알려진 한계**(ADR-0010 "명시적으로 인정하는 한계" 참고) —
   캐시 LRU 삭제, CI-로컬 레지스트리 분리, 콜드런 6시간 타임아웃 위험(재학습용
   60개 포함) — 전부 사용자가 이미 인지하고 선택한 트레이드오프이며, 실제로 그
   한계가 발현되는지는 아직 실측 전[제안].
 - GitHub Release 자산이 미래에 삭제·태그 변경되면 다운로드 스텝이 실패한다
   (사용자 팀 소유 공개 Release라 통제 가능하지만 외부 요인)[제안].
-- `python -m etchpipe.retrain run` 실제 실행(실제 MeshGraphNet·실제 드리프트 데이터)
-  은 W9-03/W9-04와 같은 이유로 로컬에서 재확인 못함(physicsnemo/torch_scatter 미설치,
-  Docker 미기동) — CI(실제 설치됨) 또는 Docker 환경에서 재확인 필요.
+- ~~`python -m etchpipe.retrain run` 실제 실행... CI 또는 Docker 환경에서 재확인
+  필요~~ → 2026-12-14 CI에서 실제 실행 확인(§9), `promoted=False`로 종료.
+
+## 9. 2026-12-14 main 머지 + 스케줄 워크플로우 실제 수동 실행[확인]
+
+**main 머지**: 같은 기간 `origin/main`에 별도 PR(#12 `codex/drift-trigger-cpu`,
+#13 `codex/fno-serving-main`)이 머지돼 `registry.py`/`retrain/__main__.py`/
+`retrain/execute.py`/`serve/inference.py` 4개 파일이 이 브랜치와 충돌했다.
+`git merge-tree`로 먼저 안전하게(워킹 트리 변경 없이) 충돌 내용을 확인한 결과
+전부 **서로 다른 기능이 같은 위치에 독립적으로 추가된 형태**(로직이 실제로
+상충하는 충돌 아님) — `_replace_text`/`resolve_artifact_path` 공존,
+`--device`/`run-batch`·`etl-batch` 서브커맨드 공존, `make_gate_fn`의 "기본값
+제거(이번 세션 수정)" + "`record_profiles`/`record_gate_progress` 콜백(main
+신기능)" 공존, `_artifact_path_for`를 공용 `resolve_artifact_path`로 교체(동작
+동일, `batch.py`가 쓰는 공개 `artifact_path_for`는 그대로 유지)로 수동 해소.
+해소 전후로 격리된 임시 worktree에서 두 번 실제로 머지→치환→`ruff check`(클린)
+→`pytest`(241~244 passed, 0 failed — `test_run_sim.py`/`test_fno.py`/
+`test_serve.py`/`test_retrain_batch.py`는 `origin/main` 단독 상태에서도 동일하게
+실패하는 이 PC의 사전 존재 환경 문제(cp949 로캘 YAML 인코딩, 루프백 소켓 차단)임을
+직접 재현해 확인했으므로 게이트에서 제외)까지 검증한 뒤 실제 브랜치에 적용(머지
+커밋 `f6779c6`), PR #14로 `main`에 머지.
+
+**스케줄 워크플로우 등록**: `workflow_dispatch`/`schedule` 트리거는 **default
+브랜치(main)에 파일이 있어야 GitHub가 인식·등록한다**는 사실을 `gh workflow
+list`로 직접 확인(머지 전엔 목록에 안 나타남, 머지 후 `active`로 등록됨) — 그
+전까지 "`--ref`로 다른 브랜치를 지정하면 된다"고 잘못 안내했던 걸 바로잡음.
+
+**실제 수동 실행**(`gh workflow run drift-retrain-schedule.yml --ref main`,
+run id `49188028554`, job id `151316287514`): 전체 28개 스텝 **전부 success**,
+00:53:49~02:37:06(약 1시간 43분)[확인, `gh api repos/.../actions/jobs/151316287514`
+직접 조회]. 핵심 확인 사항:
+- `Decide trigger` 성공 + 조건부 스텝(`Restore drift training data cache` 등)이
+  스킵되지 않고 실행됨 → `triggered=true`로 실제 판정됨을 확인.
+- `Download+process original dataset if cache missed` 성공, 로그에
+  `"dataset_hash": "4b8c0ce1bc98"` 정확히 출력 → `::error::` 가드 미실행 →
+  §7.1의 `data-v1.1-n400` 재업로드 수정이 실제 Actions 환경에서도 동작함을 확인.
+- `Run auto-retrain loop if triggered` 성공, 로그: `champion_ckpt=.../runs/
+  mgn_tuned/model.pt`(CI 레지스트리가 비어 있어 baseline에서 시작, 예상대로),
+  `dataset_hash=94892b305f74`(이번 드리프트셋), `promoted=False`(4회 시도 모두
+  BLOCK) — ADR-0002 에스컬레이션 표가 허용하는 정상 종료 상태이지 결함 아님.
+- 나머지 캐시 저장 스텝(`drift_monitor`/`drift`/`registry`/원본 400개) 전부 success.
+
+결론: W9-06의 핵심 목표(드리프트 감지→재학습 자동 트리거, champion 동적 조회,
+`data/raw` 자동 복구)가 실제 스케줄 워크플로우에서 처음부터 끝까지 정상 동작함을
+확인했다. (재학습이 매번 승격으로 이어진다는 뜻은 아니며, 이번 드리프트셋에서는
+BLOCK으로 끝난 것도 정상 범위.)
