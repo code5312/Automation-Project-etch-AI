@@ -747,9 +747,24 @@ v1.0 이후 코드 조사로 확인된 구체적 공백 6건. MSA 등 구조 전
   검증만 — 업로드 전 격리 디렉터리에서 재현 검증: `dataset_hash=4b8c0ce1bc98`
   일치, ETL 582.3초). 업로드 완료 확인(`gh release view`, 자산 state=uploaded)
   후 워크플로우를 새 태그/자산으로 갱신, 기존 `data-v1-n400`은 보존·미변경. 즉
-  Gate C 자동 복구 경로는 이제 올바른 자산을 가리킨다. **단, 실제 GitHub Actions
-  환경에서의 스케줄/수동 워크플로우 실행 자체는 여전히 미확인**(다음
-  `workflow_dispatch` 수동 1회로 재확인 필요 — 로컬 드라이런으로만 검증됨). 증거:
+  Gate C 자동 복구 경로는 이제 올바른 자산을 가리킨다.
+
+  **2026-12-14 main 머지 + 실제 스케줄 워크플로우 수동 실행 확인[확인]**: main에
+  별도로 머지된 FNO 서빙·관찰 배치 처리(PR #12/#13)와 충돌 4곳(`registry.py`/
+  `retrain/__main__.py`/`retrain/execute.py`/`serve/inference.py`, 전부 두 기능이
+  같은 위치에 독립적으로 추가된 형태 — 로직 충돌 아님)을 수동 해소해 머지(PR #14),
+  ruff 클린·pytest 244 passed로 회귀 없음 확인 후 push. main 머지로
+  `drift-retrain-schedule`이 GitHub에 `workflow_dispatch` 가능한 워크플로우로
+  등록됨(`schedule`/`workflow_dispatch` 트리거는 default 브랜치에 있어야 등록된다
+  — 이번에 직접 겪어 확인). `gh workflow run drift-retrain-schedule.yml --ref main`
+  으로 실제 수동 실행(run id 49188028554) → **전체 28개 스텝 전부 success, 약
+  1시간 43분**. 핵심 검증: `triggered=true`로 실제 판정되어 조건부 스텝들이
+  스킵되지 않고 전부 실행됐고, "Download+process original dataset if cache
+  missed" 스텝의 ETL 결과가 로그에 `"dataset_hash": "4b8c0ce1bc98"`로 정확히
+  찍혀 `::error::` 가드가 실행되지 않음(= data-v1.1-n400 재업로드 수정이 실제
+  Actions 환경에서도 동작). 재학습 루프는 `promoted=False`(4회 시도 모두
+  BLOCK, champion 유지)로 끝났는데 이는 ADR-0002 에스컬레이션 표가 허용하는
+  정상적인 결과이지 버그가 아니다. 증거:
   `reports/evidence/W9-06_drift_retrain_auto_trigger.md`,
   `docs/adr/0010-drift-retrain-auto-trigger.md`.
 

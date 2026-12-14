@@ -158,7 +158,10 @@ champion 동적 조회(결정 1) 코드에 도달하기도 전에 실패. 보완
    디렉터리에서 다운로드→`gen_splits.py`→`process_dataset` 재실행해
    `dataset_hash=4b8c0ce1bc98` 정확히 재현 검증 완료, ETL 582.3초]. 워크플로우의
    `gh release download` 대상을 `data-v1.1-n400`/`etch-raw-n400-v1.1.zip`으로
-   갱신. 상세 근거: `reports/evidence/W9-06_drift_retrain_auto_trigger.md` §7.
+   갱신. 2026-12-14 실제 GitHub Actions `workflow_dispatch`(run id
+   `49188028554`)에서도 `dataset_hash=4b8c0ce1bc98`가 정확히 재현돼
+   `::error::` 가드 없이 통과함을 확인[확인] — 로컬 드라이런뿐 아니라 실제
+   환경에서도 해결 완료. 상세 근거: `reports/evidence/W9-06_drift_retrain_auto_trigger.md` §7, §9.
 5. **동시 실행 시 레지스트리 캐시 경합**[제안, 2026-12-10 코드 리뷰 지적, 미해결]:
    `concurrency:` 그룹을 안 걸어서, 스케줄과 수동 `workflow_dispatch`가 겹치면
    각자 자기 `run_id` 키로 따로 저장하고 다음 실행은 그중 "가장 최근 것" 하나만
