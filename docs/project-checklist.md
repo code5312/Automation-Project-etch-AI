@@ -681,8 +681,9 @@ v1.0 이후 코드 조사로 확인된 구체적 공백 6건. MSA 등 구조 전
   후퇴). `fine_tune_fn` 외부 시그니처 불변이라 `loop.py`/`run()` 등 호출부 변경
   불필요. 단위테스트 2건(`load_model_a`/`train_one_epoch`/`evaluate` 몽키패치,
   physicsnemo 불필요) PASS, ruff 클린. **실제 MeshGraphNet·실제 드리프트 데이터로의
-  통합 실행은 미확인**(로컬 physicsnemo/torch_scatter 미설치, Docker 데몬 미기동 —
-  Docker 환경에서 재확인 필요). 증거:
+  통합 실행 재확인 완료**[확인, 2026-12-27] — `etch-serve:0.1` 컨테이너에서
+  `run_retrain_demo.py` 4-attempt 전체 실행, attempt3/attempt4 모두 `best_epoch`이
+  마지막 에폭이 아닌 실제 최저 검증 손실 에폭으로 정확히 기록됨 확인. 증거:
   `reports/evidence/W9-03_best_checkpoint_selection.md`,
   `docs/adr/0006-retrain-loop-best-checkpoint-selection.md`.
 - [x] W9-04 ADR + 구현: 재학습 루프 GPU 지원 — `fine_tune_fn`의 하드코딩된
