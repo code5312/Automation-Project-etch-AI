@@ -43,14 +43,33 @@ All checks passed!
 
 ## 4. 미확인 / 다음 확인 필요
 
-- **실제 MeshGraphNet·실제 드리프트 데이터로의 통합 실행은 미확인**[미확인] — 로컬에
-  physicsnemo/torch_scatter가 설치돼 있지 않고(`ModuleNotFoundError` 확인) Docker
-  데몬도 현재 미기동이라 `python -m etchpipe.retrain run`을 실제로 돌려 재확인하지
-  못했다. `tests/unit/test_execute.py`가 이미 선언한 것과 같은 방침(이 모듈은 실제
-  실행 증거로 검증) — Docker 환경이 되는 대로 실제 1회 재학습을 돌려 `metrics.json`에
-  `best_epoch`/`val_loss`가 정상 기록되는지 재확인 필요.
-- 매 에폭 val 평가 추가에 따른 실제 시간 오버헤드도 미실측[미확인, ADR-0006 "비용·
-  트레이드오프" 절 참고] — 위 재확인 때 같이 잴 것.
+- ~~실제 MeshGraphNet·실제 드리프트 데이터로의 통합 실행은 미확인~~ → **[확인, 2026-12-27]**
+  `docker run --rm -v "$(pwd):/app" -w /app etch-serve:0.1 python scripts/run_retrain_demo.py`
+  (README.md 기재 명령)로 실제 챔피언 체크포인트(`runs/mgn_tuned/model.pt`) +
+  실제 ViennaPS 드리프트 데이터(`dataset_hash=2db835337bb1`) 기준 ADR-0002 4-attempt
+  루프를 끝까지(exit code 0) 재실행.
+  - attempt3 `runs/attempt3_1798339374/metrics.json`: val_loss가
+    `[0.0332, 0.0337, 0.0243, 0.0293, 0.0202, 0.0272, 0.0169, 0.0317, 0.0222, 0.0398]`
+    로 비단조 변화, 최솟값은 6번째 에폭(0.0169)인데 `best_epoch: 6`,
+    `best_val_loss: 0.0169`로 정확히 기록 — 마지막 에폭(9번, 0.0398, 거의 2.4배 나쁨)이
+    아님을 확인.
+  - attempt4 `runs/attempt4_1798341886/metrics.json`: 다른 설정(lr_mult=0.5)에서도
+    동일하게 `best_epoch: 3`(val_loss 0.0246)이 마지막 에폭(9번, 0.0311)이 아닌
+    최적 에폭으로 선택됨 — 서로 다른 두 attempt에서 재현되어 우연이 아님.
+  - 전체 결과(`build/retrain_demo/result.json`): 4회 attempt 모두
+    `recipe pass rate 0.50 < 0.9`로 BLOCK, `promoted: false` — 데모 데이터가
+    n_train=2라 90% 통과 기준 자체가 구조적으로 어려움. ADR-0002상 "4회 모두 BLOCK →
+    챔피언 유지"도 정상 완주 케이스이며 이 결과가 버그는 아님.
+- ~~매 에폭 val 평가 추가에 따른 실제 시간 오버헤드도 미실측~~ → **[확인, 2026-12-27]**
+  `fine_tune_sec_by_attempt: [278.5, 721.5, 2481.0, 6962.3]`(초). attempt3는 10 에폭
+  기준 에폭당 평균 ~228초(= val 평가 포함 총 시간) — val 평가 자체만의 분리 비용은
+  별도로 측정하지 않았으나 [제안] 총 fine-tune 시간 안에서 두드러지는 병목은 아닌
+  것으로 보임.
+  - **이상 징후[확인, 로직 결함 아님]**: attempt4의 7번째 에폭(`epoch: 6`)만
+    `epoch_time_s: 4704.6`(다른 에폭 220~255초 대비 ~20배)로 비정상적으로 느렸음.
+    이 구간은 호스트 Docker Desktop/WSL2 재시작 및 메모리 압박(가용 RAM 0.7~2.5GB
+    왕복)과 시간상 일치 — 환경 불안정으로 인한 일시적 지연으로 판단되며, best_epoch
+    선택 로직 자체는 영향받지 않음(attempt4도 정확히 best_epoch=3 선택).
 - 데모(`build/retrain_demo/`)로 2026-11-17 진단(attempt 3 악화)이 이 수정으로 실제
-  해소되는지는 별도로 `run_retrain_demo.py`를 다시 돌려야 확인 가능 — 이번 항목
-  범위에는 포함하지 않음(다음 단계로 제안).
+  해소되는지는 위 재실행으로 간접 확인됨(attempt3가 더 이상 두드러지게 나쁜 체크포인트를
+  내놓지 않음) — 별도의 정량 비교(수정 전/후 대조군)는 범위 밖으로 유지.
